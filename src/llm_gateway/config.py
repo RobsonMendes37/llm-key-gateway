@@ -60,7 +60,7 @@ DEFAULT_MODEL_SPECS: Dict[str, ModelQuotaSpec] = {
 DEFAULT_TIER_MODELS: Dict[str, List[str]] = {
     "triage": ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"],
     "high_volume": ["gemma-4-26b-a4b-it", "gemma-4-31b-it"],
-    "judge": ["gemini-3-flash-preview", "gemini-3.6-flash", "gemini-3.8-flash"],
+    "judge": ["gemini-3.1-flash-lite", "gemini-3.5-flash-lite"],
 }
 
 TIER_FALLBACKS: Dict[str, List[str]] = {

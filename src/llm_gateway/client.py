@@ -155,7 +155,7 @@ class GeminiGatewayClient:
             "temperature": temperature,
             "maxOutputTokens": max_output_tokens,
         }
-        if slot.spec.tier == "judge" and not force_no_thinking:
+        if slot.spec.tier == "judge" and "flash-lite" not in slot.spec.model_id and not force_no_thinking:
             gen_cfg["thinkingConfig"] = {"thinkingBudget": 512}
         if expect_json and slot.spec.supports_response_schema and not force_no_schema:
             gen_cfg["responseMimeType"] = "application/json"

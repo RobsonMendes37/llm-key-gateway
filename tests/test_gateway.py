@@ -230,13 +230,13 @@ async def test_strict_round_robin_and_rpm_pacing(tmp_path):
 
 
 async def test_503_model_degraded_rotates_immediately_to_next_model(tmp_path):
-    """A 503 on gemini-3-flash-preview marks the model degraded and switches straight to gemini-3.6-flash."""
+    """A 503 on the primary judge model marks it degraded and switches straight to the secondary judge model."""
     tried = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         url = str(request.url)
         tried.append(url)
-        if "gemini-3-flash-preview" in url:
+        if "gemini-3.1-flash-lite" in url:
             return httpx.Response(
                 503,
                 json={"error": {"code": 503, "message": "This model is currently experiencing high demand."}},
@@ -254,9 +254,9 @@ async def test_503_model_degraded_rotates_immediately_to_next_model(tmp_path):
     try:
         res = await gw.generate(prompt="Judge target", tier="judge")
         assert res["ok"] is True
-        assert res["model_id"] == "gemini-3.6-flash"
+        assert res["model_id"] == "gemini-3.5-flash-lite"
         assert len(tried) == 2
-        assert sum(1 for u in tried if "gemini-3-flash-preview" in u) == 1
+        assert sum(1 for u in tried if "gemini-3.1-flash-lite" in u) == 1
     finally:
         await gw.aclose()
 
@@ -269,10 +269,9 @@ async def test_shared_429_triggers_model_and_global_backoff(tmp_path):
         url = str(request.url)
         key = request.headers.get("x-goog-api-key")
         tried.append((key, url))
-        if "gemini-3-flash-preview" in url:
+        if "gemini-3.1-flash-lite" in url:
             return httpx.Response(429, json={"error": {"code": 429, "message": "Resource exhausted"}})
-        if "gemini-3.6-flash" in url:
-            # Fail once with 429 from a different model to trigger global_backoff, wait, no - keep it deterministic:
+        if "gemini-3.5-flash-lite" in url:
             return httpx.Response(
                 200,
                 json={
@@ -292,13 +291,13 @@ async def test_shared_429_triggers_model_and_global_backoff(tmp_path):
     try:
         res = await gw.generate(prompt="Judge 429 test", tier="judge")
         assert res["ok"] is True
-        assert res["model_id"] == "gemini-3.6-flash"
-        # key_01 and key_02 hit 429 on 3-flash-preview, degrading it BEFORE key_03 is wasted on 3-flash-preview
-        preview_calls = [k for k, u in tried if "gemini-3-flash-preview" in u]
-        assert len(preview_calls) == 2
+        assert res["model_id"] == "gemini-3.5-flash-lite"
+        # key_01 and key_02 hit 429 on 3.1-flash-lite, degrading it BEFORE key_03 is wasted
+        first_model_calls = [k for k, u in tried if "gemini-3.1-flash-lite" in u]
+        assert len(first_model_calls) == 2
 
         # Simulate a second distinct model hitting 429 within 20s -> triggers _global_backoff_until
-        slot_other = gw.pool._slots[("key_01", "gemini-3.6-flash")]
+        slot_other = gw.pool._slots[("key_01", "gemini-3.5-flash-lite")]
         await gw.pool.mark_rate_limited(slot_other, retry_after_s=15.0)
         quotas = gw.pool.snapshot_model_quotas()
         assert quotas[0]["global_backoff_s"] > 0.0
