@@ -2,20 +2,27 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import time
+
 import httpx
 import pytest
 from fastapi.testclient import TestClient
 
 from llm_gateway.app import create_app
 from llm_gateway.client import GeminiGatewayClient, extract_json_payload
-from llm_gateway.config import GatewaySettings, parse_api_keys
+from llm_gateway.config import DEFAULT_MODEL_SPECS, DEFAULT_TIER_MODELS, GatewaySettings, ModelQuotaSpec, parse_api_keys
 
 
-def _make_settings(tmp_path, raw_keys: str = "AQ.Ab8RN6TESTKEY00001,AQ.Ab8RN6TESTKEY00002"):
+def _make_settings(
+    tmp_path,
+    raw_keys: str = "AQ.Ab8RN6TESTKEY00001,AQ.Ab8RN6TESTKEY00002",
+    *,
+    max_concurrent_per_key: int = 1,
+    pacing_safety_factor: float = 0.0,
+):
     keys = parse_api_keys(raw_keys)
-    from llm_gateway.config import DEFAULT_MODEL_SPECS, DEFAULT_TIER_MODELS
-
     return GatewaySettings(
         keys=keys,
         host="127.0.0.1",
@@ -24,6 +31,8 @@ def _make_settings(tmp_path, raw_keys: str = "AQ.Ab8RN6TESTKEY00001,AQ.Ab8RN6TES
         base_url="https://generativelanguage.googleapis.com/v1beta",
         tier_models={k: list(v) for k, v in DEFAULT_TIER_MODELS.items()},
         model_specs=dict(DEFAULT_MODEL_SPECS),
+        max_concurrent_per_key=max_concurrent_per_key,
+        pacing_safety_factor=pacing_safety_factor,
     )
 
 
@@ -140,6 +149,116 @@ async def test_gemma_fence_extraction_and_no_schema_flag(tmp_path):
         await gw.aclose()
 
 
+async def test_per_key_concurrency_one_and_parallel_across_keys(tmp_path):
+    """Ensures at most 1 in-flight call per key while allowing 2 keys to execute in parallel."""
+    active_by_key = {}
+    peak_by_key = {}
+    global_active = 0
+    global_peak = 0
+
+    class AsyncMockTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            nonlocal global_active, global_peak
+            api_key = request.headers.get("x-goog-api-key") or ""
+            active_by_key[api_key] = active_by_key.get(api_key, 0) + 1
+            peak_by_key[api_key] = max(peak_by_key.get(api_key, 0), active_by_key[api_key])
+            global_active += 1
+            global_peak = max(global_peak, global_active)
+            try:
+                await asyncio.sleep(0.12)
+                return httpx.Response(
+                    200,
+                    json={
+                        "candidates": [{"content": {"parts": [{"text": '{"ok": true}'}]}}],
+                        "usageMetadata": {"promptTokenCount": 10, "candidatesTokenCount": 5, "totalTokenCount": 15},
+                    },
+                )
+            finally:
+                global_active -= 1
+                active_by_key[api_key] -= 1
+
+    settings = _make_settings(tmp_path, max_concurrent_per_key=1, pacing_safety_factor=0.0)
+    gw = GeminiGatewayClient(settings, transport=AsyncMockTransport())
+    try:
+        results = await asyncio.gather(
+            *[gw.generate(prompt=f"P{i}", tier="triage") for i in range(4)]
+        )
+        assert all(r["ok"] for r in results)
+        assert max(peak_by_key.values()) == 1
+        assert global_peak == 2
+    finally:
+        await gw.aclose()
+
+
+async def test_strict_round_robin_and_rpm_pacing(tmp_path):
+    """Enforces alternating round-robin across keys and per-slot RPM pacing interval."""
+    key_sequence = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        key_sequence.append(request.headers.get("x-goog-api-key"))
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [{"content": {"parts": [{"text": '{"rr": true}'}]}}],
+                "usageMetadata": {"promptTokenCount": 10, "candidatesTokenCount": 4, "totalTokenCount": 14},
+            },
+        )
+
+    settings = _make_settings(tmp_path, pacing_safety_factor=1.0)
+    settings.tier_models["triage"] = ["gemini-3.5-flash-lite"]
+    settings.model_specs = {
+        "gemini-3.5-flash-lite": ModelQuotaSpec("gemini-3.5-flash-lite", "triage", 300, 250_000, 500, True, True)
+    }
+    gw = GeminiGatewayClient(settings, transport=httpx.MockTransport(handler))
+    try:
+        t0 = time.monotonic()
+        for i in range(4):
+            await gw.generate(prompt=f"RR {i}", tier="triage", allow_fallback=False)
+        elapsed = time.monotonic() - t0
+        assert key_sequence == [
+            "AQ.Ab8RN6TESTKEY00001",
+            "AQ.Ab8RN6TESTKEY00002",
+            "AQ.Ab8RN6TESTKEY00001",
+            "AQ.Ab8RN6TESTKEY00002",
+        ]
+        # 2 calls per slot with rpm=300 (0.2s min_interval) takes >= 0.18s across slots
+        assert elapsed >= 0.18
+    finally:
+        await gw.aclose()
+
+
+async def test_503_model_degraded_rotates_immediately_to_next_model(tmp_path):
+    """A 503 on gemini-3.8-flash marks the model degraded and switches straight to gemini-3.6-flash."""
+    tried = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        tried.append(url)
+        if "gemini-3.8-flash" in url:
+            return httpx.Response(
+                503,
+                json={"error": {"code": 503, "message": "This model is currently experiencing high demand."}},
+            )
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [{"content": {"parts": [{"text": '{"mantem_alvo": true}'}]}}],
+                "usageMetadata": {"promptTokenCount": 15, "candidatesTokenCount": 6, "totalTokenCount": 21},
+            },
+        )
+
+    settings = _make_settings(tmp_path, pacing_safety_factor=0.0)
+    gw = GeminiGatewayClient(settings, transport=httpx.MockTransport(handler))
+    try:
+        res = await gw.generate(prompt="Judge target", tier="judge")
+        assert res["ok"] is True
+        assert res["model_id"] == "gemini-3.6-flash"
+        assert len(tried) == 2
+        assert sum(1 for u in tried if "gemini-3.8-flash" in u) == 1
+    finally:
+        await gw.aclose()
+
+
 def test_fastapi_batch_and_stats_endpoints(tmp_path):
     """End-to-end TestClient test for /health, /v1/generate/batch, /v1/stats, and /v1/history."""
     def handler(request: httpx.Request) -> httpx.Response:
@@ -175,7 +294,15 @@ def test_fastapi_batch_and_stats_endpoints(tmp_path):
 
         st = client.get("/v1/stats")
         assert st.status_code == 200
-        assert st.json()["summary"]["ok_calls"] == 2
+        sdata = st.json()
+        assert sdata["summary"]["ok_calls"] == 2
+        assert "quota_summary_by_model" in sdata
+        assert len(sdata["quota_summary_by_model"]) >= 1
+        first_slot = sdata["live_slots"][0]
+        assert "rpm_remaining" in first_slot
+        assert "tpm_remaining" in first_slot
+        assert "rpd_remaining" in first_slot
+        assert "in_flight" in first_slot
 
         hist = client.get("/v1/history?job_tag=pilot")
         assert hist.status_code == 200

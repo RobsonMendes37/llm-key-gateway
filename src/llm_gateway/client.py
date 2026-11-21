@@ -141,6 +141,7 @@ class GeminiGatewayClient:
         max_output_tokens: int,
         force_no_schema: bool = False,
         force_no_sys: bool = False,
+        force_no_thinking: bool = False,
     ) -> Dict[str, Any]:
         use_sys = bool(system_instruction and slot.spec.supports_system_instruction and not force_no_sys)
         user_text = prompt
@@ -154,6 +155,8 @@ class GeminiGatewayClient:
             "temperature": temperature,
             "maxOutputTokens": max_output_tokens,
         }
+        if slot.spec.tier == "judge" and not force_no_thinking:
+            gen_cfg["thinkingConfig"] = {"thinkingBudget": 512}
         if expect_json and slot.spec.supports_response_schema and not force_no_schema:
             gen_cfg["responseMimeType"] = "application/json"
             if response_schema:
@@ -180,13 +183,14 @@ class GeminiGatewayClient:
         max_output_tokens: int = 4096,
         job_tag: str = "default",
         allow_fallback: bool = True,
-        max_attempts: int = 12,
+        max_attempts: int = 20,
     ) -> Dict[str, Any]:
         payload_hash = hashlib.sha256((prompt or "").encode("utf-8")).hexdigest()[:16]
         est_tokens = estimate_tokens(prompt, system_instruction) + min(1024, max_output_tokens // 4)
         excluded_slots: Set[Tuple[str, str]] = set()
         force_no_schema = False
         force_no_sys = False
+        force_no_thinking = False
         last_error = "Unknown error"
 
         for attempt in range(max_attempts):
@@ -216,166 +220,201 @@ class GeminiGatewayClient:
                 else:
                     raise GatewayRequestError(str(exc)) from exc
 
-            url = f"{self.settings.base_url}/models/{slot.spec.model_id}:generateContent"
-            headers = {
-                "x-goog-api-key": slot.key.secret,
-                "Content-Type": "application/json",
-            }
-            body = self._build_body(
-                slot=slot,
-                prompt=prompt,
-                system_instruction=system_instruction,
-                response_schema=response_schema,
-                expect_json=expect_json,
-                temperature=temperature,
-                max_output_tokens=max_output_tokens,
-                force_no_schema=force_no_schema,
-                force_no_sys=force_no_sys,
-            )
-
-            t0 = time.monotonic()
             try:
-                resp = await self._http.post(url, headers=headers, json=body)
-                latency_ms = int((time.monotonic() - t0) * 1000)
-            except httpx.HTTPError as exc:
-                latency_ms = int((time.monotonic() - t0) * 1000)
-                last_error = f"{type(exc).__name__}: {exc}"
-                self.storage.record_request(
-                    job_tag=job_tag,
-                    key_alias=slot.key.alias,
-                    model_id=slot.spec.model_id,
-                    tier=tier,
-                    status_code=0,
-                    latency_ms=latency_ms,
-                    retry_count=attempt,
-                    error_type=type(exc).__name__,
-                    error_detail=last_error,
-                    payload_hash=payload_hash,
-                )
-                excluded_slots.add((slot.key.alias, slot.spec.model_id))
-                continue
-
-            if resp.status_code == 200:
-                data = resp.json()
-                usage = data.get("usageMetadata") or {}
-                prompt_tok = int(usage.get("promptTokenCount") or 0)
-                out_tok = int(usage.get("candidatesTokenCount") or 0)
-                tot_tok = int(usage.get("totalTokenCount") or (prompt_tok + out_tok))
-
-                candidates = data.get("candidates") or []
-                parts = ((candidates[0].get("content") or {}).get("parts") or []) if candidates else []
-                raw_text = "".join(str(p.get("text") or "") for p in parts if isinstance(p, dict)).strip()
-
-                parsed_json = None
-                if expect_json:
-                    try:
-                        parsed_json = extract_json_payload(raw_text)
-                    except ValueError as exc:
-                        last_error = f"JSONParseError: {exc}"
-                        await self.pool.record_completion(slot, actual_tokens=tot_tok or est_tokens, success=False)
-                        self.storage.record_request(
-                            job_tag=job_tag,
-                            key_alias=slot.key.alias,
-                            model_id=slot.spec.model_id,
-                            tier=tier,
-                            status_code=200,
-                            latency_ms=latency_ms,
-                            prompt_tokens=prompt_tok,
-                            output_tokens=out_tok,
-                            total_tokens=tot_tok,
-                            retry_count=attempt,
-                            error_type="JSONParseError",
-                            error_detail=last_error,
-                            payload_hash=payload_hash,
-                        )
-                        excluded_slots.add((slot.key.alias, slot.spec.model_id))
-                        continue
-
-                await self.pool.record_completion(slot, actual_tokens=tot_tok or est_tokens, success=True)
-                self.storage.record_request(
-                    job_tag=job_tag,
-                    key_alias=slot.key.alias,
-                    model_id=slot.spec.model_id,
-                    tier=tier,
-                    status_code=200,
-                    latency_ms=latency_ms,
-                    prompt_tokens=prompt_tok,
-                    output_tokens=out_tok,
-                    total_tokens=tot_tok,
-                    retry_count=attempt,
-                    payload_hash=payload_hash,
-                )
-                return {
-                    "ok": True,
-                    "tier": tier,
-                    "model_id": slot.spec.model_id,
-                    "key_alias": slot.key.alias,
-                    "latency_ms": latency_ms,
-                    "retry_count": attempt,
-                    "usage": {
-                        "prompt_tokens": prompt_tok,
-                        "output_tokens": out_tok,
-                        "total_tokens": tot_tok,
-                    },
-                    "text": raw_text,
-                    "parsed_json": parsed_json,
+                url = f"{self.settings.base_url}/models/{slot.spec.model_id}:generateContent"
+                headers = {
+                    "x-goog-api-key": slot.key.secret,
+                    "Content-Type": "application/json",
                 }
-
-            # Error handling (never leak keys in logged messages)
-            err_text = resp.text[:400]
-            last_error = f"HTTP {resp.status_code} ({slot.spec.model_id}): {err_text}"
-            self.storage.record_request(
-                job_tag=job_tag,
-                key_alias=slot.key.alias,
-                model_id=slot.spec.model_id,
-                tier=tier,
-                status_code=resp.status_code,
-                latency_ms=latency_ms,
-                retry_count=attempt,
-                error_type=f"HTTP_{resp.status_code}",
-                error_detail=err_text,
-                payload_hash=payload_hash,
-            )
-
-            lower_err = err_text.lower()
-            if resp.status_code == 429 or resp.status_code == 503:
-                retry_after = None
-                ra_raw = resp.headers.get("Retry-After")
-                if ra_raw:
-                    try:
-                        retry_after = float(ra_raw)
-                    except ValueError:
-                        retry_after = None
-                is_daily = (
-                    "per day" in lower_err
-                    or "perday" in lower_err
-                    or "daily" in lower_err
-                    or "rpd" in lower_err
+                body = self._build_body(
+                    slot=slot,
+                    prompt=prompt,
+                    system_instruction=system_instruction,
+                    response_schema=response_schema,
+                    expect_json=expect_json,
+                    temperature=temperature,
+                    max_output_tokens=max_output_tokens,
+                    force_no_schema=force_no_schema,
+                    force_no_sys=force_no_sys,
+                    force_no_thinking=force_no_thinking,
                 )
-                await self.pool.mark_rate_limited(slot, retry_after_s=retry_after, is_daily_exhausted=is_daily)
+                req_timeout = httpx.Timeout(60.0 if slot.spec.tier == "judge" else 40.0, connect=15.0)
+
+                t0 = time.monotonic()
+                try:
+                    resp = await self._http.post(url, headers=headers, json=body, timeout=req_timeout)
+                    latency_ms = int((time.monotonic() - t0) * 1000)
+                except httpx.TimeoutException as exc:
+                    latency_ms = int((time.monotonic() - t0) * 1000)
+                    last_error = f"{type(exc).__name__}: {exc}"
+                    # Timed-out Google calls may still count against RPD
+                    await self.pool.record_completion(slot, actual_tokens=est_tokens, success=False)
+                    self.storage.record_request(
+                        job_tag=job_tag,
+                        key_alias=slot.key.alias,
+                        model_id=slot.spec.model_id,
+                        tier=tier,
+                        status_code=0,
+                        latency_ms=latency_ms,
+                        retry_count=attempt,
+                        error_type=type(exc).__name__,
+                        error_detail=last_error,
+                        payload_hash=payload_hash,
+                    )
+                    await self.pool.mark_transient_overloaded(slot, delay_s=20.0, is_timeout=True)
+                    excluded_slots.add((slot.key.alias, slot.spec.model_id))
+                    continue
+                except httpx.HTTPError as exc:
+                    latency_ms = int((time.monotonic() - t0) * 1000)
+                    last_error = f"{type(exc).__name__}: {exc}"
+                    self.storage.record_request(
+                        job_tag=job_tag,
+                        key_alias=slot.key.alias,
+                        model_id=slot.spec.model_id,
+                        tier=tier,
+                        status_code=0,
+                        latency_ms=latency_ms,
+                        retry_count=attempt,
+                        error_type=type(exc).__name__,
+                        error_detail=last_error,
+                        payload_hash=payload_hash,
+                    )
+                    await self.pool.mark_transient_overloaded(slot, delay_s=10.0)
+                    excluded_slots.add((slot.key.alias, slot.spec.model_id))
+                    continue
+
+                if resp.status_code == 200:
+                    data = resp.json()
+                    usage = data.get("usageMetadata") or {}
+                    prompt_tok = int(usage.get("promptTokenCount") or 0)
+                    out_tok = int(usage.get("candidatesTokenCount") or 0)
+                    tot_tok = int(usage.get("totalTokenCount") or (prompt_tok + out_tok))
+
+                    candidates = data.get("candidates") or []
+                    parts = ((candidates[0].get("content") or {}).get("parts") or []) if candidates else []
+                    raw_text = "".join(str(p.get("text") or "") for p in parts if isinstance(p, dict)).strip()
+
+                    parsed_json = None
+                    if expect_json:
+                        try:
+                            parsed_json = extract_json_payload(raw_text)
+                        except ValueError as exc:
+                            last_error = f"JSONParseError: {exc}"
+                            await self.pool.record_completion(slot, actual_tokens=tot_tok or est_tokens, success=False)
+                            self.storage.record_request(
+                                job_tag=job_tag,
+                                key_alias=slot.key.alias,
+                                model_id=slot.spec.model_id,
+                                tier=tier,
+                                status_code=200,
+                                latency_ms=latency_ms,
+                                prompt_tokens=prompt_tok,
+                                output_tokens=out_tok,
+                                total_tokens=tot_tok,
+                                retry_count=attempt,
+                                error_type="JSONParseError",
+                                error_detail=last_error,
+                                payload_hash=payload_hash,
+                            )
+                            excluded_slots.add((slot.key.alias, slot.spec.model_id))
+                            continue
+
+                    await self.pool.record_completion(slot, actual_tokens=tot_tok or est_tokens, success=True)
+                    self.storage.record_request(
+                        job_tag=job_tag,
+                        key_alias=slot.key.alias,
+                        model_id=slot.spec.model_id,
+                        tier=tier,
+                        status_code=200,
+                        latency_ms=latency_ms,
+                        prompt_tokens=prompt_tok,
+                        output_tokens=out_tok,
+                        total_tokens=tot_tok,
+                        retry_count=attempt,
+                        payload_hash=payload_hash,
+                    )
+                    return {
+                        "ok": True,
+                        "tier": tier,
+                        "model_id": slot.spec.model_id,
+                        "key_alias": slot.key.alias,
+                        "latency_ms": latency_ms,
+                        "retry_count": attempt,
+                        "usage": {
+                            "prompt_tokens": prompt_tok,
+                            "output_tokens": out_tok,
+                            "total_tokens": tot_tok,
+                        },
+                        "text": raw_text,
+                        "parsed_json": parsed_json,
+                    }
+
+                # Error handling (never leak keys in logged messages)
+                err_text = resp.text[:400]
+                last_error = f"HTTP {resp.status_code} ({slot.spec.model_id}): {err_text}"
+                self.storage.record_request(
+                    job_tag=job_tag,
+                    key_alias=slot.key.alias,
+                    model_id=slot.spec.model_id,
+                    tier=tier,
+                    status_code=resp.status_code,
+                    latency_ms=latency_ms,
+                    retry_count=attempt,
+                    error_type=f"HTTP_{resp.status_code}",
+                    error_detail=err_text,
+                    payload_hash=payload_hash,
+                )
+
+                lower_err = err_text.lower()
+                if resp.status_code == 503:
+                    await self.pool.mark_transient_overloaded(slot, delay_s=30.0, model_wide=True)
+                    excluded_slots.add((slot.key.alias, slot.spec.model_id))
+                    continue
+
+                if resp.status_code == 429:
+                    retry_after = None
+                    ra_raw = resp.headers.get("Retry-After")
+                    if ra_raw:
+                        try:
+                            retry_after = float(ra_raw)
+                        except ValueError:
+                            retry_after = None
+                    is_daily = (
+                        "per day" in lower_err
+                        or "perday" in lower_err
+                        or "daily" in lower_err
+                        or "rpd" in lower_err
+                    )
+                    await self.pool.mark_rate_limited(slot, retry_after_s=retry_after, is_daily_exhausted=is_daily)
+                    excluded_slots.add((slot.key.alias, slot.spec.model_id))
+                    continue
+
+                if resp.status_code in (401, 403):
+                    if "api_key" in lower_err or "permission" in lower_err or "unauthenticated" in lower_err or "key" in lower_err:
+                        await self.pool.mark_auth_failed(slot.key.alias, f"HTTP {resp.status_code}")
+                    else:
+                        await self.pool.mark_model_unsupported(slot.key.alias, slot.spec.model_id, f"HTTP {resp.status_code}")
+                    excluded_slots.add((slot.key.alias, slot.spec.model_id))
+                    continue
+
+                if resp.status_code == 404:
+                    await self.pool.mark_model_unsupported(slot.key.alias, slot.spec.model_id, "HTTP 404 model not found")
+                    excluded_slots.add((slot.key.alias, slot.spec.model_id))
+                    continue
+
+                if resp.status_code == 400 and (
+                    "schema" in lower_err or "json" in lower_err or "system" in lower_err or "thinking" in lower_err
+                ):
+                    if "system" in lower_err:
+                        force_no_sys = True
+                    if "schema" in lower_err or "mime" in lower_err or "json" in lower_err:
+                        force_no_schema = True
+                    if "thinking" in lower_err:
+                        force_no_thinking = True
+                    continue
+
                 excluded_slots.add((slot.key.alias, slot.spec.model_id))
-                continue
-
-            if resp.status_code in (401, 403):
-                if "api_key" in lower_err or "permission" in lower_err or "unauthenticated" in lower_err or "key" in lower_err:
-                    await self.pool.mark_auth_failed(slot.key.alias, f"HTTP {resp.status_code}")
-                else:
-                    await self.pool.mark_model_unsupported(slot.key.alias, slot.spec.model_id, f"HTTP {resp.status_code}")
-                excluded_slots.add((slot.key.alias, slot.spec.model_id))
-                continue
-
-            if resp.status_code == 404:
-                await self.pool.mark_model_unsupported(slot.key.alias, slot.spec.model_id, "HTTP 404 model not found")
-                excluded_slots.add((slot.key.alias, slot.spec.model_id))
-                continue
-
-            if resp.status_code == 400 and ("schema" in lower_err or "json" in lower_err or "system" in lower_err):
-                if "system" in lower_err:
-                    force_no_sys = True
-                if "schema" in lower_err or "mime" in lower_err or "json" in lower_err:
-                    force_no_schema = True
-                continue
-
-            excluded_slots.add((slot.key.alias, slot.spec.model_id))
+            finally:
+                await self.pool.release(slot)
 
         raise GatewayRequestError(f"Exhausted {max_attempts} attempts: {last_error}")

@@ -47,26 +47,24 @@ DEFAULT_MODEL_SPECS: Dict[str, ModelQuotaSpec] = {
     # Triage tier (fast Flash-Lite models with generous RPD & 250K TPM)
     "gemini-3.5-flash-lite": ModelQuotaSpec("gemini-3.5-flash-lite", "triage", 15, 250_000, 500, True, True),
     "gemini-3.1-flash-lite": ModelQuotaSpec("gemini-3.1-flash-lite", "triage", 15, 250_000, 500, True, True),
-    "gemini-2.5-flash-lite": ModelQuotaSpec("gemini-2.5-flash-lite", "triage", 10, 250_000, 20, True, True),
     # High-volume open weights (30 RPM / 14.4K RPD, smaller 16K TPM window)
-    "gemma-4-31b-it": ModelQuotaSpec("gemma-4-31b-it", "high_volume", 30, 16_000, 14_400, False, False),
     "gemma-4-26b-a4b-it": ModelQuotaSpec("gemma-4-26b-a4b-it", "high_volume", 30, 16_000, 14_400, False, False),
+    "gemma-4-31b-it": ModelQuotaSpec("gemma-4-31b-it", "high_volume", 30, 16_000, 14_400, False, False),
     # Judge tier (stronger Flash reasoning models)
     "gemini-3.8-flash": ModelQuotaSpec("gemini-3.8-flash", "judge", 5, 250_000, 20, True, True),
     "gemini-3.6-flash": ModelQuotaSpec("gemini-3.6-flash", "judge", 5, 250_000, 20, True, True),
     "gemini-3-flash-preview": ModelQuotaSpec("gemini-3-flash-preview", "judge", 5, 250_000, 20, True, True),
     "gemini-4-hydrogen": ModelQuotaSpec("gemini-4-hydrogen", "judge", 5, 250_000, 20, True, True),
-    "gemini-2.5-flash": ModelQuotaSpec("gemini-2.5-flash", "judge", 5, 250_000, 20, True, True),
 }
 
 DEFAULT_TIER_MODELS: Dict[str, List[str]] = {
-    "triage": ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-2.5-flash-lite"],
-    "high_volume": ["gemma-4-31b-it", "gemma-4-26b-a4b-it"],
-    "judge": ["gemini-3.8-flash", "gemini-3.6-flash", "gemini-3-flash-preview", "gemini-4-hydrogen", "gemini-2.5-flash"],
+    "triage": ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"],
+    "high_volume": ["gemma-4-26b-a4b-it", "gemma-4-31b-it"],
+    "judge": ["gemini-3.8-flash", "gemini-3.6-flash", "gemini-3-flash-preview", "gemini-4-hydrogen"],
 }
 
 TIER_FALLBACKS: Dict[str, List[str]] = {
-    "triage": ["high_volume"],
+    "triage": [],
     "high_volume": ["triage"],
     "judge": ["triage"],
 }
@@ -131,6 +129,8 @@ class GatewaySettings:
     base_url: str
     tier_models: Dict[str, List[str]]
     model_specs: Dict[str, ModelQuotaSpec]
+    max_concurrent_per_key: int = 1
+    pacing_safety_factor: float = 1.15
 
     @classmethod
     def from_env(cls, env_file: Optional[Path | str] = None) -> "GatewaySettings":
@@ -148,6 +148,8 @@ class GatewaySettings:
         if not db_path.is_absolute():
             db_path = BASE_DIR / db_path
         base_url = os.getenv("GATEWAY_BASE_URL", "https://generativelanguage.googleapis.com/v1beta").rstrip("/")
+        max_concurrent_per_key = max(1, int(os.getenv("GATEWAY_MAX_CONCURRENT_PER_KEY", "1")))
+        pacing_safety_factor = max(0.0, float(os.getenv("GATEWAY_PACING_SAFETY_FACTOR", "1.15")))
 
         tier_models = {
             "triage": _parse_csv_env("GATEWAY_TRIAGE_MODELS", DEFAULT_TIER_MODELS["triage"]),
@@ -168,4 +170,6 @@ class GatewaySettings:
             base_url=base_url,
             tier_models=tier_models,
             model_specs=specs,
+            max_concurrent_per_key=max_concurrent_per_key,
+            pacing_safety_factor=pacing_safety_factor,
         )

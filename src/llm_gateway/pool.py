@@ -1,4 +1,4 @@
-"""Proactive multi-key and multi-model quota pool with sliding-window RPM/TPM and daily RPD."""
+"""Proactive multi-key and multi-model quota pool with sliding-window RPM/TPM, daily RPD, per-key serialization, and strict round-robin."""
 
 from __future__ import annotations
 
@@ -42,14 +42,18 @@ class SlotState:
 
 
 class KeyModelPool:
-    """Thread/async-safe scheduler rotating across (key_alias, model_id) slots."""
+    """Thread/async-safe scheduler enforcing per-key concurrency limits, round-robin, and RPM/TPM/RPD pacing."""
 
     def __init__(self, settings: GatewaySettings, storage: AuditStorage) -> None:
         self.settings = settings
         self.storage = storage
-        self._lock = asyncio.Lock()
+        self._cond = asyncio.Condition()
         self._current_day = utc_day_str()
         self._slots: Dict[Tuple[str, str], SlotState] = {}
+        self._in_flight_by_key: Dict[str, int] = {k.alias: 0 for k in settings.keys}
+        self._key_last_used_mono: Dict[str, float] = {k.alias: 0.0 for k in settings.keys}
+        self._model_degraded_until: Dict[str, float] = {}
+        self._recent_model_timeouts: Dict[str, Deque[float]] = {}
 
         usage_map = storage.get_daily_usage_map(self._current_day)
         for key in settings.keys:
@@ -83,6 +87,8 @@ class KeyModelPool:
         spec = infer_model_spec(model_id, tier)
         usage_map = self.storage.get_daily_usage_map(self._current_day)
         for key in self.settings.keys:
+            self._in_flight_by_key.setdefault(key.alias, 0)
+            self._key_last_used_mono.setdefault(key.alias, 0.0)
             saved = usage_map.get((key.alias, model_id), {})
             self._slots[(key.alias, model_id)] = SlotState(
                 key=key,
@@ -131,7 +137,7 @@ class KeyModelPool:
         est_tokens: int = 1000,
         excluded_slots: Optional[Set[Tuple[str, str]]] = None,
         allow_fallback: bool = True,
-        max_wait_s: float = 20.0,
+        max_wait_s: float = 45.0,
     ) -> SlotState:
         if not self.settings.keys:
             raise NoAvailableSlotError("No GEMINI_API_KEYS configured in gateway settings.")
@@ -140,17 +146,22 @@ class KeyModelPool:
         deadline = time.monotonic() + max_wait_s
 
         while True:
-            wait_needed: Optional[float] = None
-            async with self._lock:
+            async with self._cond:
                 self._roll_day_if_needed()
                 now_wall = time.time()
                 now_mono = time.monotonic()
                 candidates = self._candidate_models(tier, model_id, allow_fallback)
 
-                ready: List[Tuple[Tuple[int, int, float, float], SlotState]] = []
+                ready: List[Tuple[Tuple[int, int, float, int, float], SlotState]] = []
                 min_wait = float("inf")
+                any_key_busy = False
 
                 for t_rank, m_rank, mid in candidates:
+                    degraded_until = self._model_degraded_until.get(mid, 0.0)
+                    if now_wall < degraded_until:
+                        min_wait = min(min_wait, degraded_until - now_wall)
+                        continue
+
                     for key in self.settings.keys:
                         slot_id = (key.alias, mid)
                         if slot_id in excluded:
@@ -163,6 +174,11 @@ class KeyModelPool:
                         # Never send a prompt that cannot fit inside a single minute TPM budget
                         if est_tokens > slot.spec.tpm:
                             continue
+
+                        if self._in_flight_by_key.get(key.alias, 0) >= self.settings.max_concurrent_per_key:
+                            any_key_busy = True
+                            continue
+
                         if now_wall < slot.cooldown_until:
                             min_wait = min(min_wait, slot.cooldown_until - now_wall)
                             continue
@@ -177,9 +193,16 @@ class KeyModelPool:
                             min_wait = min(min_wait, max(0.25, (oldest + 60.0) - now_mono))
                             continue
 
+                        min_interval_s = (60.0 / max(1, slot.spec.rpm)) * self.settings.pacing_safety_factor
+                        if min_interval_s > 0.0 and slot.last_used_mono > 0.0:
+                            elapsed = now_mono - slot.last_used_mono
+                            if elapsed < min_interval_s:
+                                min_wait = min(min_wait, max(0.05, min_interval_s - elapsed))
+                                continue
+
                         rpm_ratio = rpm_used / max(1, slot.spec.rpm)
-                        tpm_ratio = tpm_used / max(1, slot.spec.tpm)
-                        score = (t_rank, m_rank, rpm_ratio + tpm_ratio, slot.last_used_mono)
+                        key_last = self._key_last_used_mono.get(key.alias, 0.0)
+                        score = (t_rank, m_rank, key_last, slot.daily_requests, rpm_ratio)
                         ready.append((score, slot))
 
                 if ready:
@@ -187,20 +210,29 @@ class KeyModelPool:
                     chosen = ready[0][1]
                     chosen.recent_requests.append((now_mono, est_tokens))
                     chosen.last_used_mono = now_mono
+                    self._key_last_used_mono[chosen.key.alias] = now_mono
+                    self._in_flight_by_key[chosen.key.alias] = self._in_flight_by_key.get(chosen.key.alias, 0) + 1
                     return chosen
 
-                if min_wait < float("inf"):
-                    remaining = deadline - now_mono
-                    if remaining > 0.1 and min_wait <= remaining:
-                        wait_needed = min(min_wait, 10.0)
+                remaining = deadline - now_mono
+                if (any_key_busy or min_wait < float("inf")) and remaining > 0.05:
+                    sleep_for = min(remaining, min_wait if min_wait < float("inf") else 2.0, 5.0)
+                    sleep_for = max(0.05, sleep_for)
+                    try:
+                        await asyncio.wait_for(self._cond.wait(), timeout=sleep_for)
+                    except asyncio.TimeoutError:
+                        pass
+                    continue
 
-            if wait_needed is not None:
-                await asyncio.sleep(wait_needed)
-                continue
+                raise NoAvailableSlotError(
+                    f"No available key/model slot for tier={tier}, model_id={model_id} (est_tokens={est_tokens})."
+                )
 
-            raise NoAvailableSlotError(
-                f"No available key/model slot for tier={tier}, model_id={model_id} (est_tokens={est_tokens})."
-            )
+    async def release(self, slot: SlotState) -> None:
+        async with self._cond:
+            cur = self._in_flight_by_key.get(slot.key.alias, 0)
+            self._in_flight_by_key[slot.key.alias] = max(0, cur - 1)
+            self._cond.notify_all()
 
     async def record_completion(
         self,
@@ -209,7 +241,7 @@ class KeyModelPool:
         actual_tokens: int,
         success: bool,
     ) -> None:
-        async with self._lock:
+        async with self._cond:
             self._roll_day_if_needed()
             if slot.recent_requests and actual_tokens > 0:
                 ts, _ = slot.recent_requests[-1]
@@ -231,7 +263,7 @@ class KeyModelPool:
         retry_after_s: Optional[float] = None,
         is_daily_exhausted: bool = False,
     ) -> None:
-        async with self._lock:
+        async with self._cond:
             now_wall = time.time()
             if is_daily_exhausted:
                 until = _next_utc_midnight_ts()
@@ -240,22 +272,60 @@ class KeyModelPool:
                 delay = max(5.0, min(retry_after_s if retry_after_s is not None else 65.0, 300.0))
                 until = now_wall + delay
             slot.cooldown_until = max(slot.cooldown_until, until)
+            self._cond.notify_all()
+        self.storage.set_cooldown(slot.key.alias, slot.spec.model_id, slot.cooldown_until)
+
+    async def mark_transient_overloaded(
+        self,
+        slot: SlotState,
+        *,
+        delay_s: float = 30.0,
+        model_wide: bool = False,
+        is_timeout: bool = False,
+    ) -> None:
+        async with self._cond:
+            now_wall = time.time()
+            now_mono = time.monotonic()
+            mid = slot.spec.model_id
+            slot.cooldown_until = max(slot.cooldown_until, now_wall + delay_s)
+
+            if model_wide:
+                self._model_degraded_until[mid] = max(
+                    self._model_degraded_until.get(mid, 0.0),
+                    now_wall + delay_s,
+                )
+
+            if is_timeout:
+                dq = self._recent_model_timeouts.setdefault(mid, deque())
+                dq.append(now_mono)
+                cutoff = now_mono - 60.0
+                while dq and dq[0] < cutoff:
+                    dq.popleft()
+                if len(dq) >= 2:
+                    self._model_degraded_until[mid] = max(
+                        self._model_degraded_until.get(mid, 0.0),
+                        now_wall + delay_s,
+                    )
+
+            self._cond.notify_all()
         self.storage.set_cooldown(slot.key.alias, slot.spec.model_id, slot.cooldown_until)
 
     async def mark_auth_failed(self, key_alias: str, reason: str) -> None:
-        async with self._lock:
+        async with self._cond:
             for (k_alias, _mid), slot in self._slots.items():
                 if k_alias == key_alias:
                     slot.disabled_reason = f"auth: {reason}"
+            self._cond.notify_all()
         for (k_alias, mid) in list(self._slots.keys()):
             if k_alias == key_alias:
                 self.storage.disable_slot(k_alias, mid, f"auth: {reason}")
 
     async def mark_model_unsupported(self, key_alias: str, model_id: str, reason: str) -> None:
-        async with self._lock:
+        async with self._cond:
             slot = self._slots.get((key_alias, model_id))
             if slot:
                 slot.disabled_reason = f"unsupported: {reason}"
+            self._cond.notify_all()
         self.storage.disable_slot(key_alias, model_id, f"unsupported: {reason}")
 
     def snapshot_slots(self) -> List[Dict]:
@@ -264,20 +334,67 @@ class KeyModelPool:
         rows = []
         for slot in self._slots.values():
             rpm_used, tpm_used = slot.prune_window(now_mono)
+            degraded_s = round(max(0.0, self._model_degraded_until.get(slot.spec.model_id, 0.0) - now_wall), 1)
             rows.append(
                 {
                     "key_alias": slot.key.alias,
                     "key_masked": slot.key.masked,
                     "model_id": slot.spec.model_id,
                     "tier": slot.spec.tier,
+                    "in_flight": self._in_flight_by_key.get(slot.key.alias, 0),
                     "rpm_used": rpm_used,
                     "rpm_limit": slot.spec.rpm,
+                    "rpm_remaining": max(0, slot.spec.rpm - rpm_used),
                     "tpm_used": tpm_used,
                     "tpm_limit": slot.spec.tpm,
+                    "tpm_remaining": max(0, slot.spec.tpm - tpm_used),
                     "daily_requests": slot.daily_requests,
                     "rpd_limit": slot.spec.rpd,
+                    "rpd_remaining": max(0, slot.spec.rpd - slot.daily_requests),
                     "cooling_down_s": round(max(0.0, slot.cooldown_until - now_wall), 1),
+                    "model_degraded_s": degraded_s,
                     "disabled_reason": slot.disabled_reason,
                 }
             )
         return rows
+
+    def snapshot_model_quotas(self) -> List[Dict]:
+        now_wall = time.time()
+        now_mono = time.monotonic()
+        by_model: Dict[str, Dict] = {}
+        for slot in self._slots.values():
+            mid = slot.spec.model_id
+            entry = by_model.setdefault(
+                mid,
+                {
+                    "model_id": mid,
+                    "tier": slot.spec.tier,
+                    "keys_active": 0,
+                    "rpm_used": 0,
+                    "rpm_limit": 0,
+                    "rpm_remaining": 0,
+                    "tpm_used": 0,
+                    "tpm_limit": 0,
+                    "tpm_remaining": 0,
+                    "rpd_used": 0,
+                    "rpd_limit": 0,
+                    "rpd_remaining": 0,
+                    "model_degraded_s": round(
+                        max(0.0, self._model_degraded_until.get(mid, 0.0) - now_wall), 1
+                    ),
+                },
+            )
+            if slot.disabled_reason:
+                continue
+            rpm_used, tpm_used = slot.prune_window(now_mono)
+            entry["keys_active"] += 1
+            entry["rpm_used"] += rpm_used
+            entry["rpm_limit"] += slot.spec.rpm
+            entry["rpm_remaining"] += max(0, slot.spec.rpm - rpm_used)
+            entry["tpm_used"] += tpm_used
+            entry["tpm_limit"] += slot.spec.tpm
+            entry["tpm_remaining"] += max(0, slot.spec.tpm - tpm_used)
+            entry["rpd_used"] += slot.daily_requests
+            entry["rpd_limit"] += slot.spec.rpd
+            entry["rpd_remaining"] += max(0, slot.spec.rpd - slot.daily_requests)
+        return list(by_model.values())

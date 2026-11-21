@@ -103,6 +103,7 @@ def create_app(
     async def stats() -> Dict[str, Any]:
         gw: GeminiGatewayClient = application.state.gateway
         data = gw.storage.get_stats()
+        data["quota_summary_by_model"] = gw.pool.snapshot_model_quotas()
         data["live_slots"] = gw.pool.snapshot_slots()
         return data
 
