@@ -1,0 +1,20 @@
+services:
+  gateway:
+    build: .
+    container_name: llm-key-gateway
+    ports:
+      - "127.0.0.1:8100:8100"
+    env_file:
+      - .env
+    environment:
+      - GATEWAY_HOST=0.0.0.0
+      - GATEWAY_PORT=8100
+      - GATEWAY_DB_PATH=/app/data/gateway_audit.db
+    volumes:
+      - ./data:/app/data
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8100/health', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+    restart: unless-stopped
