@@ -21,6 +21,7 @@ def _make_settings(
     *,
     max_concurrent_per_key: int = 1,
     pacing_safety_factor: float = 0.0,
+    global_min_interval_s: float = 0.0,
 ):
     keys = parse_api_keys(raw_keys)
     return GatewaySettings(
@@ -33,6 +34,7 @@ def _make_settings(
         model_specs=dict(DEFAULT_MODEL_SPECS),
         max_concurrent_per_key=max_concurrent_per_key,
         pacing_safety_factor=pacing_safety_factor,
+        global_min_interval_s=global_min_interval_s,
     )
 
 
@@ -228,13 +230,13 @@ async def test_strict_round_robin_and_rpm_pacing(tmp_path):
 
 
 async def test_503_model_degraded_rotates_immediately_to_next_model(tmp_path):
-    """A 503 on gemini-3.8-flash marks the model degraded and switches straight to gemini-3.6-flash."""
+    """A 503 on gemini-3-flash-preview marks the model degraded and switches straight to gemini-3.6-flash."""
     tried = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         url = str(request.url)
         tried.append(url)
-        if "gemini-3.8-flash" in url:
+        if "gemini-3-flash-preview" in url:
             return httpx.Response(
                 503,
                 json={"error": {"code": 503, "message": "This model is currently experiencing high demand."}},
@@ -254,7 +256,52 @@ async def test_503_model_degraded_rotates_immediately_to_next_model(tmp_path):
         assert res["ok"] is True
         assert res["model_id"] == "gemini-3.6-flash"
         assert len(tried) == 2
-        assert sum(1 for u in tried if "gemini-3.8-flash" in u) == 1
+        assert sum(1 for u in tried if "gemini-3-flash-preview" in u) == 1
+    finally:
+        await gw.aclose()
+
+
+async def test_shared_429_triggers_model_and_global_backoff(tmp_path):
+    """2 distinct keys returning 429 on one model degrades it immediately; 2 models returning 429 trigger global backoff."""
+    tried = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        key = request.headers.get("x-goog-api-key")
+        tried.append((key, url))
+        if "gemini-3-flash-preview" in url:
+            return httpx.Response(429, json={"error": {"code": 429, "message": "Resource exhausted"}})
+        if "gemini-3.6-flash" in url:
+            # Fail once with 429 from a different model to trigger global_backoff, wait, no - keep it deterministic:
+            return httpx.Response(
+                200,
+                json={
+                    "candidates": [{"content": {"parts": [{"text": '{"mantem_alvo": true}'}]}}],
+                    "usageMetadata": {"promptTokenCount": 12, "candidatesTokenCount": 4, "totalTokenCount": 16},
+                },
+            )
+        return httpx.Response(200, json={"candidates": [{"content": {"parts": [{"text": '{"ok": true}'}]}}]})
+
+    settings = _make_settings(
+        tmp_path,
+        "AQ.Ab8RN6TESTKEY00001,AQ.Ab8RN6TESTKEY00002,AQ.Ab8RN6TESTKEY00003",
+        pacing_safety_factor=0.0,
+        global_min_interval_s=0.0,
+    )
+    gw = GeminiGatewayClient(settings, transport=httpx.MockTransport(handler))
+    try:
+        res = await gw.generate(prompt="Judge 429 test", tier="judge")
+        assert res["ok"] is True
+        assert res["model_id"] == "gemini-3.6-flash"
+        # key_01 and key_02 hit 429 on 3-flash-preview, degrading it BEFORE key_03 is wasted on 3-flash-preview
+        preview_calls = [k for k, u in tried if "gemini-3-flash-preview" in u]
+        assert len(preview_calls) == 2
+
+        # Simulate a second distinct model hitting 429 within 20s -> triggers _global_backoff_until
+        slot_other = gw.pool._slots[("key_01", "gemini-3.6-flash")]
+        await gw.pool.mark_rate_limited(slot_other, retry_after_s=15.0)
+        quotas = gw.pool.snapshot_model_quotas()
+        assert quotas[0]["global_backoff_s"] > 0.0
     finally:
         await gw.aclose()
 

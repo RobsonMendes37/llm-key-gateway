@@ -183,7 +183,7 @@ class GeminiGatewayClient:
         max_output_tokens: int = 4096,
         job_tag: str = "default",
         allow_fallback: bool = True,
-        max_attempts: int = 20,
+        max_attempts: int = 10,
     ) -> Dict[str, Any]:
         payload_hash = hashlib.sha256((prompt or "").encode("utf-8")).hexdigest()[:16]
         est_tokens = estimate_tokens(prompt, system_instruction) + min(1024, max_output_tokens // 4)
@@ -238,7 +238,7 @@ class GeminiGatewayClient:
                     force_no_sys=force_no_sys,
                     force_no_thinking=force_no_thinking,
                 )
-                req_timeout = httpx.Timeout(60.0 if slot.spec.tier == "judge" else 40.0, connect=15.0)
+                req_timeout = httpx.Timeout(45.0 if slot.spec.tier == "judge" else 35.0, connect=15.0)
 
                 t0 = time.monotonic()
                 try:

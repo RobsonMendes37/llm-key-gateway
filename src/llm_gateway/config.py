@@ -60,7 +60,7 @@ DEFAULT_MODEL_SPECS: Dict[str, ModelQuotaSpec] = {
 DEFAULT_TIER_MODELS: Dict[str, List[str]] = {
     "triage": ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"],
     "high_volume": ["gemma-4-26b-a4b-it", "gemma-4-31b-it"],
-    "judge": ["gemini-3.8-flash", "gemini-3.6-flash", "gemini-3-flash-preview", "gemini-4-hydrogen"],
+    "judge": ["gemini-3-flash-preview", "gemini-3.6-flash", "gemini-3.8-flash"],
 }
 
 TIER_FALLBACKS: Dict[str, List[str]] = {
@@ -131,6 +131,7 @@ class GatewaySettings:
     model_specs: Dict[str, ModelQuotaSpec]
     max_concurrent_per_key: int = 1
     pacing_safety_factor: float = 1.15
+    global_min_interval_s: float = 1.2
 
     @classmethod
     def from_env(cls, env_file: Optional[Path | str] = None) -> "GatewaySettings":
@@ -150,6 +151,7 @@ class GatewaySettings:
         base_url = os.getenv("GATEWAY_BASE_URL", "https://generativelanguage.googleapis.com/v1beta").rstrip("/")
         max_concurrent_per_key = max(1, int(os.getenv("GATEWAY_MAX_CONCURRENT_PER_KEY", "1")))
         pacing_safety_factor = max(0.0, float(os.getenv("GATEWAY_PACING_SAFETY_FACTOR", "1.15")))
+        global_min_interval_s = max(0.0, float(os.getenv("GATEWAY_GLOBAL_MIN_INTERVAL_S", "1.2")))
 
         tier_models = {
             "triage": _parse_csv_env("GATEWAY_TRIAGE_MODELS", DEFAULT_TIER_MODELS["triage"]),
@@ -172,4 +174,5 @@ class GatewaySettings:
             model_specs=specs,
             max_concurrent_per_key=max_concurrent_per_key,
             pacing_safety_factor=pacing_safety_factor,
+            global_min_interval_s=global_min_interval_s,
         )

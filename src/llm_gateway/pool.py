@@ -54,6 +54,10 @@ class KeyModelPool:
         self._key_last_used_mono: Dict[str, float] = {k.alias: 0.0 for k in settings.keys}
         self._model_degraded_until: Dict[str, float] = {}
         self._recent_model_timeouts: Dict[str, Deque[float]] = {}
+        self._last_global_dispatch_mono: float = 0.0
+        self._global_backoff_until: float = 0.0
+        self._recent_429_by_model: Dict[str, Deque[Tuple[float, str]]] = {}
+        self._recent_global_429_models: Deque[Tuple[float, str]] = deque()
 
         usage_map = storage.get_daily_usage_map(self._current_day)
         for key in settings.keys:
@@ -137,7 +141,7 @@ class KeyModelPool:
         est_tokens: int = 1000,
         excluded_slots: Optional[Set[Tuple[str, str]]] = None,
         allow_fallback: bool = True,
-        max_wait_s: float = 45.0,
+        max_wait_s: float = 90.0,
     ) -> SlotState:
         if not self.settings.keys:
             raise NoAvailableSlotError("No GEMINI_API_KEYS configured in gateway settings.")
@@ -150,6 +154,32 @@ class KeyModelPool:
                 self._roll_day_if_needed()
                 now_wall = time.time()
                 now_mono = time.monotonic()
+                remaining = deadline - now_mono
+
+                if now_wall < self._global_backoff_until:
+                    if remaining > 0.05:
+                        sleep_for = max(0.05, min(self._global_backoff_until - now_wall, remaining, 5.0))
+                        try:
+                            await asyncio.wait_for(self._cond.wait(), timeout=sleep_for)
+                        except asyncio.TimeoutError:
+                            pass
+                        continue
+                    raise NoAvailableSlotError(
+                        f"Global 429 backoff active ({self._global_backoff_until - now_wall:.1f}s remaining)."
+                    )
+
+                if self.settings.global_min_interval_s > 0.0 and self._last_global_dispatch_mono > 0.0:
+                    since_last = now_mono - self._last_global_dispatch_mono
+                    if since_last < self.settings.global_min_interval_s:
+                        gap = self.settings.global_min_interval_s - since_last
+                        if remaining > 0.05:
+                            sleep_for = max(0.05, min(gap, remaining, 5.0))
+                            try:
+                                await asyncio.wait_for(self._cond.wait(), timeout=sleep_for)
+                            except asyncio.TimeoutError:
+                                pass
+                            continue
+
                 candidates = self._candidate_models(tier, model_id, allow_fallback)
 
                 ready: List[Tuple[Tuple[int, int, float, int, float], SlotState]] = []
@@ -210,11 +240,11 @@ class KeyModelPool:
                     chosen = ready[0][1]
                     chosen.recent_requests.append((now_mono, est_tokens))
                     chosen.last_used_mono = now_mono
+                    self._last_global_dispatch_mono = now_mono
                     self._key_last_used_mono[chosen.key.alias] = now_mono
                     self._in_flight_by_key[chosen.key.alias] = self._in_flight_by_key.get(chosen.key.alias, 0) + 1
                     return chosen
 
-                remaining = deadline - now_mono
                 if (any_key_busy or min_wait < float("inf")) and remaining > 0.05:
                     sleep_for = min(remaining, min_wait if min_wait < float("inf") else 2.0, 5.0)
                     sleep_for = max(0.05, sleep_for)
@@ -265,13 +295,34 @@ class KeyModelPool:
     ) -> None:
         async with self._cond:
             now_wall = time.time()
+            now_mono = time.monotonic()
+            mid = slot.spec.model_id
             if is_daily_exhausted:
                 until = _next_utc_midnight_ts()
                 slot.daily_requests = max(slot.daily_requests, slot.spec.rpd)
             else:
-                delay = max(5.0, min(retry_after_s if retry_after_s is not None else 65.0, 300.0))
+                delay = max(5.0, min(retry_after_s if retry_after_s is not None else 45.0, 300.0))
                 until = now_wall + delay
             slot.cooldown_until = max(slot.cooldown_until, until)
+
+            if not is_daily_exhausted:
+                cutoff = now_mono - 20.0
+                dq = self._recent_429_by_model.setdefault(mid, deque())
+                dq.append((now_mono, slot.key.alias))
+                while dq and dq[0][0] < cutoff:
+                    dq.popleft()
+                if len({k for _, k in dq}) >= 2:
+                    self._model_degraded_until[mid] = max(
+                        self._model_degraded_until.get(mid, 0.0),
+                        now_wall + 35.0,
+                    )
+
+                self._recent_global_429_models.append((now_mono, mid))
+                while self._recent_global_429_models and self._recent_global_429_models[0][0] < cutoff:
+                    self._recent_global_429_models.popleft()
+                if len({m for _, m in self._recent_global_429_models}) >= 2:
+                    self._global_backoff_until = max(self._global_backoff_until, now_wall + 25.0)
+
             self._cond.notify_all()
         self.storage.set_cooldown(slot.key.alias, slot.spec.model_id, slot.cooldown_until)
 
@@ -361,6 +412,7 @@ class KeyModelPool:
     def snapshot_model_quotas(self) -> List[Dict]:
         now_wall = time.time()
         now_mono = time.monotonic()
+        global_backoff_s = round(max(0.0, self._global_backoff_until - now_wall), 1)
         by_model: Dict[str, Dict] = {}
         for slot in self._slots.values():
             mid = slot.spec.model_id
@@ -382,6 +434,7 @@ class KeyModelPool:
                     "model_degraded_s": round(
                         max(0.0, self._model_degraded_until.get(mid, 0.0) - now_wall), 1
                     ),
+                    "global_backoff_s": global_backoff_s,
                 },
             )
             if slot.disabled_reason:
