@@ -75,7 +75,7 @@ class GeminiGatewayClient:
         self.storage = storage or AuditStorage(settings.db_path)
         self.pool = KeyModelPool(settings, self.storage)
         self._http = httpx.AsyncClient(
-            timeout=httpx.Timeout(90.0, connect=15.0),
+            timeout=httpx.Timeout(max(130.0, settings.judge_timeout_s + 10.0), connect=15.0),
             limits=httpx.Limits(max_connections=60, max_keepalive_connections=30),
             transport=transport,
         )
@@ -238,7 +238,8 @@ class GeminiGatewayClient:
                     force_no_sys=force_no_sys,
                     force_no_thinking=force_no_thinking,
                 )
-                req_timeout = httpx.Timeout(45.0 if slot.spec.tier == "judge" else 35.0, connect=15.0)
+                timeout_s = self.settings.judge_timeout_s if slot.spec.tier == "judge" else self.settings.triage_timeout_s
+                req_timeout = httpx.Timeout(timeout_s, connect=15.0)
 
                 t0 = time.monotonic()
                 try:
@@ -386,6 +387,11 @@ class GeminiGatewayClient:
                         or "rpd" in lower_err
                     )
                     await self.pool.mark_rate_limited(slot, retry_after_s=retry_after, is_daily_exhausted=is_daily)
+                    excluded_slots.add((slot.key.alias, slot.spec.model_id))
+                    continue
+
+                if resp.status_code == 402:
+                    await self.pool.mark_auth_failed(slot.key.alias, "HTTP 402 credits depleted")
                     excluded_slots.add((slot.key.alias, slot.spec.model_id))
                     continue
 

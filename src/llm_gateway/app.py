@@ -24,6 +24,7 @@ class GenerateRequest(BaseModel):
     max_output_tokens: int = 4096
     job_tag: str = "default"
     allow_fallback: bool = True
+    max_attempts: int = Field(default=10, ge=1, le=10)
 
 
 class BatchItemRequest(BaseModel):
@@ -134,6 +135,7 @@ def create_app(
                 max_output_tokens=req.max_output_tokens,
                 job_tag=req.job_tag,
                 allow_fallback=req.allow_fallback,
+                max_attempts=req.max_attempts,
             )
         except GatewayRequestError as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc

@@ -132,13 +132,15 @@ class GatewaySettings:
     max_concurrent_per_key: int = 1
     pacing_safety_factor: float = 1.15
     global_min_interval_s: float = 1.2
+    judge_timeout_s: float = 120.0
+    triage_timeout_s: float = 60.0
 
     @classmethod
     def from_env(cls, env_file: Optional[Path | str] = None) -> "GatewaySettings":
         target_env = Path(env_file) if env_file else (BASE_DIR / ".env")
         if target_env.exists():
             load_dotenv(target_env, override=False)
-        else:
+        elif env_file is None:
             load_dotenv(override=False)
 
         keys = parse_api_keys(os.getenv("GEMINI_API_KEYS", ""))
@@ -152,6 +154,8 @@ class GatewaySettings:
         max_concurrent_per_key = max(1, int(os.getenv("GATEWAY_MAX_CONCURRENT_PER_KEY", "1")))
         pacing_safety_factor = max(0.0, float(os.getenv("GATEWAY_PACING_SAFETY_FACTOR", "1.15")))
         global_min_interval_s = max(0.0, float(os.getenv("GATEWAY_GLOBAL_MIN_INTERVAL_S", "1.2")))
+        judge_timeout_s = max(5.0, float(os.getenv("GATEWAY_JUDGE_TIMEOUT_S", "120.0")))
+        triage_timeout_s = max(5.0, float(os.getenv("GATEWAY_TRIAGE_TIMEOUT_S", "60.0")))
 
         tier_models = {
             "triage": _parse_csv_env("GATEWAY_TRIAGE_MODELS", DEFAULT_TIER_MODELS["triage"]),
@@ -175,4 +179,6 @@ class GatewaySettings:
             max_concurrent_per_key=max_concurrent_per_key,
             pacing_safety_factor=pacing_safety_factor,
             global_min_interval_s=global_min_interval_s,
+            judge_timeout_s=judge_timeout_s,
+            triage_timeout_s=triage_timeout_s,
         )

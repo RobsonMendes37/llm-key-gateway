@@ -10,7 +10,7 @@ readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }
 authors = [
-    { name = "Robson & BR-ACC Forensics Team" }
+    { name = "Robson & BR-ACC Audit Forensics Team" }
 ]
 dependencies = [
     "fastapi>=0.115.0",

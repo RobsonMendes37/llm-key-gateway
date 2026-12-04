@@ -360,3 +360,19 @@ def test_extract_json_payload_edge_cases():
     assert extract_json_payload('Texto antes ```json\n{"x": 2}\n``` fim') == {"x": 2}
     with pytest.raises(ValueError):
         extract_json_payload("sem json nenhum")
+
+
+def test_gateway_timeout_defaults_and_env_override(tmp_path, monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEYS", "AQ.Ab8RN6TESTKEY00001")
+    monkeypatch.delenv("GATEWAY_JUDGE_TIMEOUT_S", raising=False)
+    monkeypatch.delenv("GATEWAY_TRIAGE_TIMEOUT_S", raising=False)
+    monkeypatch.setenv("GATEWAY_DB_PATH", str(tmp_path / "gw_default.db"))
+    cfg_default = GatewaySettings.from_env(env_file=tmp_path / "missing.env")
+    assert cfg_default.judge_timeout_s == 120.0
+    assert cfg_default.triage_timeout_s == 60.0
+
+    monkeypatch.setenv("GATEWAY_JUDGE_TIMEOUT_S", "150")
+    monkeypatch.setenv("GATEWAY_TRIAGE_TIMEOUT_S", "75")
+    cfg_custom = GatewaySettings.from_env(env_file=tmp_path / "missing.env")
+    assert cfg_custom.judge_timeout_s == 150.0
+    assert cfg_custom.triage_timeout_s == 75.0
